@@ -1,0 +1,1 @@
+{"compilerOptions":{"jsx":"preserve","module":"ESNext","moduleResolution":"bundler","strict":true,"target":"ES2022","types":["vite/client"]},"include":["src/**/*.ts","src/**/*.vue","vite.config.ts"]}

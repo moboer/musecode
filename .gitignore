@@ -1,0 +1,17 @@
+# Go build artifacts
+/system-base
+*.exe
+*.test
+*.out
+/bin/
+
+# Frontend
+web/node_modules/
+# NOTE: web/dist is a build output and is ignored; the embedded placeholder
+# lives in internal/webui/dist/index.html and IS checked in on purpose
+# (do not add a global "dist/" rule — it would hide the placeholder).
+web/dist/
+
+# Misc
+*.log
+.DS_Store
