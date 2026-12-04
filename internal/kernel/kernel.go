@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -22,24 +23,62 @@ const CircuitBreakerThreshold = 5
 const ShutdownGrace = 30 * time.Second
 
 type entry struct {
-	plugin  Plugin
-	state   State
-	cfg     map[string]any
-	panics  int // consecutive panic count (circuit breaker)
-	started bool
+	plugin   Plugin
+	state    State
+	cfg      map[string]any
+	panics   int // consecutive panic count (circuit breaker)
+	started  bool
+	starting bool // Start() in flight (Enable re-entry guard)
+	removing bool // Uninstall in flight (Enable rejected)
+}
+
+// PluginInfo is the read model for one registered plugin (List, M01, M09, M12).
+type PluginInfo struct {
+	Manifest Manifest
+	State    State
+	Panics   int
+}
+
+// ConfigStore is the durable home for per-plugin config (M01). It is
+// optional: without one, config lives in memory only (phase-1 default).
+type ConfigStore interface {
+	LoadConfigs() (map[string]map[string]any, error)
+	SaveConfig(id string, cfg map[string]any) error
 }
 
 type Kernel struct {
-	mu       sync.Mutex
-	plugins  map[string]*entry
-	order    []string // registration order
-	routes   []routeEntry
-	Bus      *EventBus
-	DI       *Container
-	Log      *Logger
-	Pool     Pool
-	checkers []Checker
-	server   *http.Server
+	mu        sync.RWMutex
+	plugins   map[string]*entry
+	order     []string // registration order
+	routes    []routeEntry
+	routeIdx  map[string][]routeEntry // "METHOD firstseg" -> candidates (hot path)
+	routeFall []routeEntry            // patterns whose first segment is a {param}
+	Bus       *EventBus
+	DI        *Container
+	Log       *Logger
+	Pool      Pool
+	checkers  []Checker
+	server    *http.Server
+	cfgStore  ConfigStore
+	savedCfgs map[string]map[string]any // persisted configs, applied at Register
+}
+
+// indexRouteLocked files one route into the dispatch index. Caller holds mu.
+func (k *Kernel) indexRouteLocked(re routeEntry) {
+	if len(re.segs) > 0 && !strings.HasPrefix(re.segs[0], "{") {
+		key := re.route.Method + " " + re.segs[0]
+		k.routeIdx[key] = append(k.routeIdx[key], re)
+		return
+	}
+	k.routeFall = append(k.routeFall, re)
+}
+
+func (k *Kernel) rebuildIndexLocked() {
+	k.routeIdx = map[string][]routeEntry{}
+	k.routeFall = nil
+	for _, re := range k.routes {
+		k.indexRouteLocked(re)
+	}
 }
 
 func New(pool Pool, log *Logger) *Kernel {
@@ -50,11 +89,12 @@ func New(pool Pool, log *Logger) *Kernel {
 		log = NewLogger(nil)
 	}
 	return &Kernel{
-		plugins: map[string]*entry{},
-		Bus:     NewEventBus(),
-		DI:      NewContainer(),
-		Log:     log,
-		Pool:    pool,
+		plugins:  map[string]*entry{},
+		routeIdx: map[string][]routeEntry{},
+		Bus:      NewEventBus(),
+		DI:       NewContainer(),
+		Log:      log,
+		Pool:     pool,
 	}
 }
 
@@ -65,8 +105,8 @@ func (k *Kernel) AddChecker(c Checker) {
 }
 
 func (k *Kernel) Checkers() []Checker {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
 	return append([]Checker(nil), k.checkers...)
 }
 
@@ -81,10 +121,16 @@ func (k *Kernel) Register(ctx context.Context, p Plugin) error {
 		k.mu.Unlock()
 		return fmt.Errorf("plugin %s already registered", m.ID)
 	}
-	k.plugins[m.ID] = &entry{plugin: p, state: StateInstalled, cfg: map[string]any{}}
+	initialCfg := map[string]any{}
+	if saved, ok := k.savedCfgs[m.ID]; ok {
+		initialCfg = saved
+	}
+	k.plugins[m.ID] = &entry{plugin: p, state: StateInstalled, cfg: initialCfg}
 	k.order = append(k.order, m.ID)
 	for _, r := range p.Routes() {
-		k.routes = append(k.routes, routeEntry{pluginID: m.ID, route: r, segs: split(r.Pattern)})
+		re := routeEntry{pluginID: m.ID, route: r, segs: split(r.Pattern)}
+		k.routes = append(k.routes, re)
+		k.indexRouteLocked(re)
 	}
 	k.mu.Unlock()
 	if err := SafeCall(ctx, func(ctx context.Context) error { return p.Init(ctx) }); err != nil {
@@ -94,8 +140,8 @@ func (k *Kernel) Register(ctx context.Context, p Plugin) error {
 }
 
 func (k *Kernel) State(id string) (State, bool) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
 	e, ok := k.plugins[id]
 	if !ok {
 		return "", false
@@ -104,8 +150,8 @@ func (k *Kernel) State(id string) (State, bool) {
 }
 
 func (k *Kernel) Manifests() []Manifest {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
 	var out []Manifest
 	for _, id := range k.order {
 		if e, ok := k.plugins[id]; ok {
@@ -115,25 +161,13 @@ func (k *Kernel) Manifests() []Manifest {
 	return out
 }
 
-func (k *Kernel) List() []struct {
-	Manifest Manifest
-	State    State
-	Panics   int
-} {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	var out []struct {
-		Manifest Manifest
-		State    State
-		Panics   int
-	}
+func (k *Kernel) List() []PluginInfo {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	var out []PluginInfo
 	for _, id := range k.order {
 		if e, ok := k.plugins[id]; ok {
-			out = append(out, struct {
-				Manifest Manifest
-				State    State
-				Panics   int
-			}{e.plugin.Manifest(), e.state, e.panics})
+			out = append(out, PluginInfo{e.plugin.Manifest(), e.state, e.panics})
 		}
 	}
 	return out
@@ -141,8 +175,15 @@ func (k *Kernel) List() []struct {
 
 // EnabledDependents returns enabled plugins that (transitively) depend on id.
 func (k *Kernel) EnabledDependents(id string) []string {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	return k.enabledDependentsLocked(id)
+}
+
+// enabledDependentsLocked is EnabledDependents for callers holding mu
+// (read or write), so a dependents check and the state transition it
+// guards can happen atomically (see disable).
+func (k *Kernel) enabledDependentsLocked(id string) []string {
 	var out []string
 	for pid, e := range k.plugins {
 		if pid == id || e.state != StateEnabled {
@@ -194,6 +235,14 @@ func (k *Kernel) Enable(ctx context.Context, id string) error {
 		k.mu.Unlock()
 		return nil
 	}
+	if e.removing {
+		k.mu.Unlock()
+		return fmt.Errorf("plugin %s is being uninstalled", id)
+	}
+	if e.starting {
+		k.mu.Unlock()
+		return fmt.Errorf("plugin %s start already in progress", id)
+	}
 	for _, d := range e.plugin.Manifest().Dependencies {
 		de, dok := k.plugins[d]
 		if !dok || de.state != StateEnabled {
@@ -201,15 +250,27 @@ func (k *Kernel) Enable(ctx context.Context, id string) error {
 			return fmt.Errorf("plugin %s: dependency %s not enabled", id, d)
 		}
 	}
+	// Mark in-flight under the lock: a concurrent Enable can no longer
+	// pass the checks and double-Start the plugin (previously possible).
+	e.starting = true
 	k.mu.Unlock()
-	if err := SafeCall(ctx, func(ctx context.Context) error { return e.plugin.Start(ctx) }); err != nil {
+	err := SafeCall(ctx, func(ctx context.Context) error { return e.plugin.Start(ctx) })
+	k.mu.Lock()
+	e.starting = false
+	if err == nil && !e.removing {
+		e.state = StateEnabled
+		e.started = true
+		// A manual (re-)enable is a fresh start for the circuit
+		// breaker: without this, a plugin re-enabled after a trip
+		// kept its old panic count and re-tripped on the first
+		// new panic instead of after 5 consecutive ones.
+		e.panics = 0
+	}
+	k.mu.Unlock()
+	if err != nil {
 		k.recordPanic(id)
 		return err
 	}
-	k.mu.Lock()
-	e.state = StateEnabled
-	e.started = true
-	k.mu.Unlock()
 	return nil
 }
 
@@ -217,53 +278,68 @@ func (k *Kernel) Enable(ctx context.Context, id string) error {
 // event subscriptions, PRESERVES all plugin data. Rejected when enabled
 // downstream dependents exist; states then remain unchanged.
 func (k *Kernel) Disable(ctx context.Context, id string) error {
-	if affected := k.EnabledDependents(id); len(affected) > 0 {
-		return &DependentsError{Affected: affected}
-	}
-	return k.disableLocked(ctx, id)
+	return k.disable(ctx, id, false)
 }
 
-func (k *Kernel) disableLocked(ctx context.Context, id string) error {
+// disable performs the dependents check (unless forced) and the state
+// transition in ONE lock hold. Previously the check and the transition
+// ran under separate lock acquisitions: a dependent could be Enabled in
+// between, leaving an enabled plugin on top of a disabled dependency
+// (DAG TOCTOU). The state flips BEFORE Stop runs, so new requests get
+// 503 immediately instead of being served by a plugin that is stopping.
+func (k *Kernel) disable(ctx context.Context, id string, force bool) error {
 	k.mu.Lock()
 	e, ok := k.plugins[id]
 	if !ok {
 		k.mu.Unlock()
 		return fmt.Errorf("plugin %s not found", id)
 	}
-	if e.state == StateDisabled || e.state == StateInstalled {
-		e.state = StateDisabled
-		k.mu.Unlock()
-		k.Bus.UnsubscribeAll(id)
-		return nil
+	if !force {
+		if affected := k.enabledDependentsLocked(id); len(affected) > 0 {
+			k.mu.Unlock()
+			return &DependentsError{Affected: affected}
+		}
 	}
-	k.mu.Unlock()
-	_ = SafeCall(ctx, func(ctx context.Context) error { return e.plugin.Stop(ctx) })
-	k.Bus.UnsubscribeAll(id)
-	k.mu.Lock()
+	wasStarted := e.started
 	e.state = StateDisabled
 	e.started = false
+	p := e.plugin
 	k.mu.Unlock()
+	k.Bus.UnsubscribeAll(id)
+	if wasStarted {
+		_ = SafeCall(ctx, func(ctx context.Context) error { return p.Stop(ctx) })
+	}
 	return nil
 }
 
 // ForceDisable is used by the circuit breaker (protection, not admin action).
 func (k *Kernel) forceDisable(id string) {
-	_ = k.disableLocked(context.Background(), id)
+	_ = k.disable(context.Background(), id, true)
 }
 
 // Uninstall: disable first, then remove registry metadata. Data is only
 // purged when purge=true is passed to the plugin's Uninstall.
 func (k *Kernel) Uninstall(ctx context.Context, id string, purge bool) error {
-	if affected := k.EnabledDependents(id); len(affected) > 0 {
-		return &DependentsError{Affected: affected}
-	}
+	// Mark removing under the same lock hold as the dependents check:
+	// Enable refuses from here on, so the plugin cannot be restarted
+	// while it is being torn down (previously it could, and was then
+	// deleted from the registry while running).
 	k.mu.Lock()
 	e, ok := k.plugins[id]
-	k.mu.Unlock()
 	if !ok {
+		k.mu.Unlock()
 		return fmt.Errorf("plugin %s not found", id)
 	}
-	if err := k.disableLocked(ctx, id); err != nil {
+	if affected := k.enabledDependentsLocked(id); len(affected) > 0 {
+		k.mu.Unlock()
+		return &DependentsError{Affected: affected}
+	}
+	e.removing = true
+	k.mu.Unlock()
+	if err := k.disable(ctx, id, true); err != nil {
+		k.mu.Lock()
+		e.removing = false
+		k.mu.Unlock()
 		return err
 	}
 	if purge {
@@ -278,6 +354,7 @@ func (k *Kernel) Uninstall(ctx context.Context, id string, purge bool) error {
 		}
 	}
 	k.routes = routes
+	k.rebuildIndexLocked()
 	for i, oid := range k.order {
 		if oid == id {
 			k.order = append(k.order[:i], k.order[i+1:]...)
@@ -285,6 +362,59 @@ func (k *Kernel) Uninstall(ctx context.Context, id string, purge bool) error {
 		}
 	}
 	k.mu.Unlock()
+	return nil
+}
+
+// SetConfigStore installs the durable config store and loads persisted
+// configs; Register applies them to plugins registered afterwards.
+func (k *Kernel) SetConfigStore(cs ConfigStore) error {
+	if cs == nil {
+		return nil
+	}
+	cfgs, err := cs.LoadConfigs()
+	if err != nil {
+		return fmt.Errorf("load plugin configs: %w", err)
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.cfgStore = cs
+	k.savedCfgs = cfgs
+	return nil
+}
+
+// validateConfig checks cfg against the plugin's declared ConfigSchema
+// (key -> JSON type name). Previously the schema was carried in the
+// manifest but never enforced, so a config PUT could store values of
+// entirely wrong types ("type pollution") and the plugin only found out
+// at use time. Plugins without a schema accept any config, as before.
+func validateConfig(schema map[string]string, cfg map[string]any) error {
+	if len(schema) == 0 {
+		return nil
+	}
+	for key, v := range cfg {
+		want, declared := schema[key]
+		if !declared {
+			return fmt.Errorf("config key %q not declared in schema", key)
+		}
+		var ok bool
+		switch want {
+		case "string":
+			_, ok = v.(string)
+		case "bool":
+			_, ok = v.(bool)
+		case "number":
+			_, ok = v.(float64)
+		case "object":
+			_, ok = v.(map[string]any)
+		case "array":
+			_, ok = v.([]any)
+		default:
+			ok = true // unknown schema type name: do not reject
+		}
+		if !ok {
+			return fmt.Errorf("config key %q: want %s, got %T", key, want, v)
+		}
+	}
 	return nil
 }
 
@@ -296,9 +426,19 @@ func (k *Kernel) SetConfig(id string, cfg map[string]any) error {
 		k.mu.Unlock()
 		return fmt.Errorf("plugin %s not found", id)
 	}
+	if err := validateConfig(e.plugin.Manifest().ConfigSchema, cfg); err != nil {
+		k.mu.Unlock()
+		return err
+	}
 	e.cfg = cfg
 	p := e.plugin
+	cs := k.cfgStore
 	k.mu.Unlock()
+	if cs != nil {
+		if err := cs.SaveConfig(id, cfg); err != nil {
+			return fmt.Errorf("persist plugin config: %w", err)
+		}
+	}
 	if cc, ok := p.(ConfigChanger); ok {
 		return cc.OnConfigChange(cfg)
 	}
@@ -306,8 +446,8 @@ func (k *Kernel) SetConfig(id string, cfg map[string]any) error {
 }
 
 func (k *Kernel) GetConfig(id string) (map[string]any, bool) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
 	e, ok := k.plugins[id]
 	if !ok {
 		return nil, false
@@ -316,8 +456,8 @@ func (k *Kernel) GetConfig(id string) (map[string]any, bool) {
 }
 
 func (k *Kernel) CircuitStatus(id string) (panics int, disabled bool, ok bool) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
 	e, exists := k.plugins[id]
 	if !exists {
 		return 0, false, false
@@ -403,33 +543,53 @@ func (k *Kernel) Validate(ctx context.Context) error {
 // Uninstalled / unknown -> 404.
 func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	segs := split(r.URL.Path)
-	k.mu.Lock()
-	entries := append([]routeEntry(nil), k.routes...)
-	k.mu.Unlock()
-	for _, re := range entries {
-		if re.route.Method != r.Method {
-			continue
+	// Hot path: one RLock, index lookup by (method, first segment) —
+	// previously every request took the write lock, copied the whole
+	// route slice, and linearly scanned it with an allocating match.
+	k.mu.RLock()
+	var cands []routeEntry
+	if len(segs) > 0 {
+		cands = k.routeIdx[r.Method+" "+segs[0]]
+	}
+	var matched *routeEntry
+	var vars map[string]string
+	var state State
+	for i := range cands {
+		if v, ok := match(cands[i].segs, segs); ok {
+			matched, vars = &cands[i], v
+			break
 		}
-		vars, ok := match(re.segs, segs)
-		if !ok {
-			continue
+	}
+	if matched == nil {
+		for i := range k.routeFall {
+			if k.routeFall[i].route.Method != r.Method {
+				continue
+			}
+			if v, ok := match(k.routeFall[i].segs, segs); ok {
+				matched, vars = &k.routeFall[i], v
+				break
+			}
 		}
-		state, exists := k.State(re.pluginID)
-		if !exists {
-			http.NotFound(w, r)
-			return
+	}
+	exists := false
+	if matched != nil {
+		if e, ok := k.plugins[matched.pluginID]; ok {
+			state, exists = e.state, true
 		}
-		if state != StateEnabled {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"code":503,"data":null,"reason":"plugin disabled"}`))
-			return
-		}
-		rr := r.WithContext(context.WithValue(r.Context(), pathKey{}, vars))
-		k.invoke(re.pluginID, re.route.Handler, w, rr)
+	}
+	k.mu.RUnlock()
+	if matched == nil || !exists {
+		http.NotFound(w, r)
 		return
 	}
-	http.NotFound(w, r)
+	if state != StateEnabled {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"code":503,"data":null,"reason":"plugin disabled"}`))
+		return
+	}
+	rr := r.WithContext(context.WithValue(r.Context(), pathKey{}, vars))
+	k.invoke(matched.pluginID, matched.route.Handler, w, rr)
 }
 
 func (k *Kernel) invoke(pluginID string, h http.HandlerFunc, w http.ResponseWriter, r *http.Request) {
@@ -473,7 +633,7 @@ func (k *Kernel) Shutdown() error {
 	}
 	order := k.topoOrder()
 	for i := len(order) - 1; i >= 0; i-- {
-		_ = k.disableLocked(ctx, order[i])
+		_ = k.disable(ctx, order[i], true)
 	}
 	return k.Pool.Close()
 }

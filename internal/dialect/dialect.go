@@ -3,7 +3,10 @@
 // second dialect can be added without touching business code.
 package dialect
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 type Dialect interface {
 	Name() string
@@ -38,16 +41,5 @@ func (Postgres) Upsert(table string, cols []string, conflict string) string {
 		updates += fmt.Sprintf("%s = EXCLUDED.%s", c, c)
 	}
 	return fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s",
-		table, join(cols), placeholders, conflict, updates)
-}
-
-func join(s []string) string {
-	out := ""
-	for i, v := range s {
-		if i > 0 {
-			out += ", "
-		}
-		out += v
-	}
-	return out
+		table, strings.Join(cols, ", "), placeholders, conflict, updates)
 }

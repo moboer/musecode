@@ -86,15 +86,85 @@ type Service struct {
 	actions   map[string]bool // registered permission actions
 	Audit     audit.Store
 	Now       func() time.Time
+
+	store      Store // durable write-through persistence; nil = memory only
+	persistErr error // first write-through failure, if any (see PersistErr)
 }
 
-func New(a audit.Store) *Service {
+func New(a audit.Store) *Service { return NewWithStore(a, nil) }
+
+// NewWithStore returns a Service whose mutations are written through to
+// st (AD-03a PostgreSQL). Call Load before serving when st is non-nil.
+func NewWithStore(a audit.Store, st Store) *Service {
 	return &Service{
 		tenants: map[string]*Tenant{}, orgs: map[string]*Org{},
 		users: map[string]*User{}, byName: map[string]string{},
 		sessions: map[string]*session{}, records: map[string]*Record{},
 		attempts: map[string]int{}, lockedTil: map[string]time.Time{},
 		actions: map[string]bool{}, Audit: a, Now: time.Now,
+		store: st,
+	}
+}
+
+// Load populates the in-memory working set from the durable Store.
+// Sessions, login attempts and locks are NOT loaded: they are in-process
+// by AD-04(a) and reset on restart by design.
+func (s *Service) Load() error {
+	if s.store == nil {
+		return nil
+	}
+	tenants, orgs, users, actions, records, err := s.store.LoadAll()
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range tenants {
+		t := tenants[i]
+		s.tenants[t.ID] = &t
+	}
+	for i := range orgs {
+		o := orgs[i]
+		s.orgs[o.ID] = &o
+	}
+	for i := range users {
+		u := users[i]
+		if u.Permissions == nil {
+			u.Permissions = map[string]bool{}
+		}
+		s.users[u.ID] = &u
+		s.byName[normalizeUsername(u.Username)] = u.ID
+	}
+	for _, a := range actions {
+		s.actions[a] = true
+	}
+	for i := range records {
+		r := records[i]
+		s.records[r.ID] = &r
+	}
+	return nil
+}
+
+// TenantCount reports how many tenants are currently loaded.
+func (s *Service) TenantCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.tenants)
+}
+
+// PersistErr returns the first write-through persistence failure, if any.
+// Mutating Service methods cannot return errors (their signatures are
+// phase-1 API), so failures are latched here instead of being dropped.
+func (s *Service) PersistErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.persistErr
+}
+
+// persist latches the first write-through error. Callers hold s.mu.
+func (s *Service) persist(err error) {
+	if err != nil && s.persistErr == nil {
+		s.persistErr = err
 	}
 }
 
@@ -105,6 +175,9 @@ func (s *Service) CreateTenant(id, name string) *Tenant {
 	defer s.mu.Unlock()
 	t := &Tenant{ID: id, Name: name}
 	s.tenants[id] = t
+	if s.store != nil {
+		s.persist(s.store.SaveTenant(*t))
+	}
 	return t
 }
 
@@ -114,6 +187,9 @@ func (s *Service) DisableTenant(id string) {
 	defer s.mu.Unlock()
 	if t, ok := s.tenants[id]; ok {
 		t.Disabled = true
+		if s.store != nil {
+			s.persist(s.store.SaveTenant(*t))
+		}
 	}
 	for tok, sess := range s.sessions {
 		if sess.TenantID == id {
@@ -134,6 +210,9 @@ func (s *Service) CreateOrg(o Org) *Org {
 	o.Ancestors = anc
 	cp := o
 	s.orgs[o.ID] = &cp
+	if s.store != nil {
+		s.persist(s.store.SaveOrg(cp))
+	}
 	return &cp
 }
 
@@ -153,6 +232,9 @@ func (s *Service) DeleteOrg(id string) error {
 		}
 	}
 	delete(s.orgs, id)
+	if s.store != nil {
+		s.persist(s.store.DeleteOrg(id))
+	}
 	return nil
 }
 
@@ -165,10 +247,20 @@ func (s *Service) Org(id string) (*Org, bool) {
 
 // --- users & auth ---
 
+// normalizeUsername keys account lookup and login-attempt accounting.
+// Without it, "Admin" / " admin " were different keys: lockout counters
+// could be sidestepped by varying case/whitespace, and two accounts
+// differing only in case could coexist ambiguously.
+func normalizeUsername(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
 func (s *Service) CreateUser(u User, password string) *User {
+	// Hash BEFORE taking the lock: hashing is ~ms of CPU and must not
+	// block every other service operation (it previously did).
+	hash, salt := security.HashPassword(password)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	hash, salt := security.HashPassword(password)
 	u.PasswordHash, u.Salt = hash, salt
 	if u.Permissions == nil {
 		u.Permissions = map[string]bool{}
@@ -178,35 +270,70 @@ func (s *Service) CreateUser(u User, password string) *User {
 	}
 	cp := u
 	s.users[u.ID] = &cp
-	s.byName[u.Username] = u.ID
+	s.byName[normalizeUsername(u.Username)] = u.ID
+	if s.store != nil {
+		s.persist(s.store.SaveUser(cp))
+	}
 	return &cp
 }
 
 func (s *Service) Login(username, password string) (string, error) {
+	key := normalizeUsername(username)
+
+	// Phase 1 (locked): lockout check + credential snapshot. The password
+	// hash is verified WITHOUT the lock in phase 2 — previously the lock
+	// was held across ~10000 SHA-256 iterations, stalling every other
+	// operation (session checks, authorization) behind each login.
+	s.mu.Lock()
+	if til, ok := s.lockedTil[key]; ok && s.Now().Before(til) {
+		s.mu.Unlock()
+		return "", ErrLocked
+	}
+	var snap User
+	exists := false
+	if uid, ok := s.byName[key]; ok {
+		if u := s.users[uid]; u != nil {
+			snap, exists = *u, true
+		}
+	}
+	s.mu.Unlock()
+
+	// Phase 2 (unlocked): unknown users burn the same hashing work as
+	// known users (DummyVerify), so timing does not enumerate accounts.
+	verified := false
+	if exists {
+		verified = security.VerifyPassword(password, snap.Salt, snap.PasswordHash)
+	} else {
+		security.DummyVerify(password)
+	}
+
+	// Phase 3 (locked): re-validate against current state — the account
+	// may have been disabled or its password changed during phase 2.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.Now()
-	if til, ok := s.lockedTil[username]; ok && now.Before(til) {
+	if til, ok := s.lockedTil[key]; ok && now.Before(til) {
 		return "", ErrLocked
 	}
-	uid, ok := s.byName[username]
-	var u *User
-	if ok {
-		u = s.users[uid]
-	}
-	// Unknown user and wrong password: identical error, both count as failures.
-	if !ok || u == nil || u.Disabled || !security.VerifyPassword(password, u.Salt, u.PasswordHash) {
-		s.attempts[username]++
-		if s.attempts[username] >= MaxLoginFailures {
-			s.lockedTil[username] = now.Add(LockDuration)
-			s.attempts[username] = 0
+	fail := func() (string, error) {
+		s.attempts[key]++
+		if s.attempts[key] >= MaxLoginFailures {
+			s.lockedTil[key] = now.Add(LockDuration)
+			s.attempts[key] = 0
 		}
 		return "", ErrInvalidCredentials
+	}
+	if !exists || !verified {
+		return fail()
+	}
+	u := s.users[snap.ID]
+	if u == nil || u.Disabled || u.PasswordHash != snap.PasswordHash {
+		return fail()
 	}
 	if t, ok := s.tenants[u.TenantID]; ok && t.Disabled {
 		return "", ErrInvalidCredentials
 	}
-	s.attempts[username] = 0
+	delete(s.attempts, key) // success clears the counter entry entirely
 	tok := security.NewToken()
 	s.sessions[tok] = &session{Token: tok, UserID: u.ID, TenantID: u.TenantID, DeptID: u.DeptID, Scope: u.Scope}
 	return tok, nil
@@ -231,14 +358,17 @@ func (s *Service) SessionCount() int {
 
 // ChangePassword changes the password and invalidates ALL existing sessions of the user.
 func (s *Service) ChangePassword(userID, newPassword string) error {
+	hash, salt := security.HashPassword(newPassword) // before the lock, as in CreateUser
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, ok := s.users[userID]
 	if !ok {
 		return fmt.Errorf("user not found")
 	}
-	hash, salt := security.HashPassword(newPassword)
 	u.PasswordHash, u.Salt = hash, salt
+	if s.store != nil {
+		s.persist(s.store.SaveUser(*u))
+	}
 	for tok, sess := range s.sessions {
 		if sess.UserID == userID {
 			delete(s.sessions, tok)
@@ -252,6 +382,9 @@ func (s *Service) DisableUser(userID string) {
 	defer s.mu.Unlock()
 	if u, ok := s.users[userID]; ok {
 		u.Disabled = true
+		if s.store != nil {
+			s.persist(s.store.SaveUser(*u))
+		}
 	}
 	for tok, sess := range s.sessions {
 		if sess.UserID == userID {
@@ -266,6 +399,9 @@ func (s *Service) RegisterAction(action string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.actions[action] = true
+	if s.store != nil {
+		s.persist(s.store.SaveAction(action))
+	}
 }
 
 // Authorize: an UNREGISTERED action is denied by default for everyone,
@@ -292,6 +428,9 @@ func (s *Service) Grant(userID, action string) {
 	defer s.mu.Unlock()
 	if u, ok := s.users[userID]; ok {
 		u.Permissions[action] = true
+		if s.store != nil {
+			s.persist(s.store.SaveUser(*u))
+		}
 	}
 }
 
@@ -302,10 +441,15 @@ func (s *Service) PutRecord(r Record) {
 	defer s.mu.Unlock()
 	cp := r
 	s.records[r.ID] = &cp
+	if s.store != nil {
+		s.persist(s.store.SaveRecord(cp))
+	}
 }
 
 // GetRecord enforces tenant filtering from the auth context: a record of
-// another tenant is indistinguishable from a missing record.
+// another tenant is indistinguishable from a missing record. It returns
+// a COPY: previously it handed out the live *Record, so a caller could
+// mutate (or race with) the stored row, bypassing the repository layer.
 func (s *Service) GetRecord(ac authctx.Context, id string) (*Record, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -313,7 +457,8 @@ func (s *Service) GetRecord(ac authctx.Context, id string) (*Record, bool) {
 	if !ok || r.TenantID != ac.TenantID {
 		return nil, false
 	}
-	return r, true
+	cp := *r
+	return &cp, true
 }
 
 // ListRecords applies data-scope filtering inside the tenant.
@@ -375,7 +520,7 @@ func (p *Plugin) Routes() []kernel.Route {
 
 func (p *Plugin) login(w http.ResponseWriter, r *http.Request) {
 	var body struct{ Username, Password string }
-	if err := decodeJSON(r, &body); err != nil {
+	if err := contract.DecodeJSON(r, &body); err != nil {
 		contract.WriteError(w, r, http.StatusBadRequest, &contract.AppError{Code: 1006})
 		return
 	}
@@ -405,9 +550,4 @@ func (p *Plugin) getRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	contract.WriteOK(w, rec)
-}
-
-func decodeJSON(r *http.Request, v any) error {
-	defer r.Body.Close()
-	return jsonDecode(r, v)
 }

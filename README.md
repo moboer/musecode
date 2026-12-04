@@ -38,6 +38,8 @@ internal/modules/m12/  /health/live, /health/ready, /health/diag
 internal/security/     password hashing + HMAC signing/verify
 internal/license/      LicenseVerifier: ed25519 impl + dev verifier
 internal/dialect/      PostgreSQL dialect (pagination, upsert)
+internal/pgdb/         real PostgreSQL pool (pgx/stdlib) behind kernel.Pool + schema migration
+internal/store/pgstore/ PostgreSQL stores: m02.Store (IAM) + kernel.ConfigStore (plugin config)
 internal/storage/      StorageProvider + local-disk impl
 internal/demo/         demo-echo, demo-b (depends on demo-echo), demo-panic
 internal/webui/        embedded frontend placeholder (dist/index.html, checked in)
@@ -55,6 +57,40 @@ go build -o /tmp/system-base ./cmd/server
 Seed data: tenants `t1`/`t2`, user `admin` / `admin12345` (tenant t1),
 records `rec-t1` (t1) and `rec-t2` (t2).
 
+### PostgreSQL persistence (AD-03a, landed 2026-11-30)
+
+Set `SYSTEM_BASE_DB_DSN` and the server runs on PostgreSQL; leave it unset
+and it runs on the phase-1 in-memory stores (unit tests stay hermetic).
+
+```bash
+deploy/pg-start.sh   # dev-only user-space PostgreSQL 16, see below
+export SYSTEM_BASE_DB_DSN=postgres://postgres@localhost:5432/system_base?sslmode=disable
+/tmp/system-base
+```
+
+- **Durable**: tenants, orgs, users (password hash + salt, permissions,
+  scope), registered actions, tenant records, per-plugin config, audit
+  records (append-only in PG too — the PG audit store has no update/delete
+  method either). The IAM service loads its working set from PG at boot
+  and writes every mutation through; plugin configs load at `Register`
+  and persist on `SetConfig`.
+- **Not durable, by design**: sessions, login attempts and locks —
+  in-process per AD-04(a); a restart means logging in again.
+- **Schema**: idempotent DDL (`CREATE TABLE IF NOT EXISTS` + indexes) in
+  `internal/pgdb`, executed at startup when a DSN is configured.
+- **Fail-fast**: a configured-but-unreachable DSN exits the process with a
+  clear error before the port is opened (verified).
+- **Dev database**: `deploy/pg-start.sh` runs a user-space PostgreSQL 16.9
+  (binaries in `~/workspace/tools/postgresql`, data in
+  `~/workspace/system-base-pgdata`, both in the workspace so they survive
+  this VM being replaced; the script re-creates/starts it idempotently).
+  It uses **trust auth on localhost and the zonky embedded binaries —
+  development only**. Production must use a distro/managed PostgreSQL
+  with real credentials and proper auth.
+- Known gap: the watchdog cron restores the `system-base` service only,
+  not PostgreSQL. After a VM replacement, run `deploy/pg-start.sh`
+  before/with the service restore.
+
 Startup is **fail-fast**: DB ping + license verification run before the port
 is opened; on failure the process exits with a clear error and never listens.
 `SIGINT`/`SIGTERM` triggers graceful shutdown: stop accepting, drain within
@@ -64,9 +100,14 @@ is opened; on failure the process exits with a clear error and never listens.
 
 ```bash
 go build ./... && go vet ./... && go test ./...
+SYSTEM_BASE_TEST_DSN=postgres://postgres@localhost:5432/system_base?sslmode=disable \
+  go test ./internal/store/pgstore/   # PG integration tests (skip without the env var)
 ```
 
-21 tests, all passing at delivery. Acceptance criteria are 1:1 automated
+25 tests, all passing; plus 4 PostgreSQL integration tests (29 total with
+`SYSTEM_BASE_TEST_DSN` set) covering IAM write-through + reload,
+cross-tenant isolation against the real DB, append-only audit in PG, and
+plugin-config round-trip. Acceptance criteria are 1:1 automated
 tests, including:
 
 - `TestM01_AC1_DisableUpstreamRejectedWithDependents` — disabling plugin A
@@ -122,8 +163,8 @@ embedded placeholder at `/` until `web/dist` output is copied into
 - **Phase 2**: M03 Open API governance (AppKey registry, quotas, DTO
   whitelist), M04 communication bus (WS/SSE abstraction — the basestation
   work is the reference), M07 dynamic config/feature flags/dict UI, M09 menu
-  + full i18n management, real PostgreSQL pool + migrations behind the
-  existing interfaces.
+  + full i18n management. (The real PostgreSQL pool + migrations originally
+  scheduled here landed early, on 2026-11-30 — see above.)
 - **Phase 3**: M08 theme engine, M10 notification center, M11 file cabinet
   (S3/MinIO provider) + drafts, M13 extensibility (hooks/webhooks),
   Redis-backed sessions if multi-instance is ever approved (AD-04 change).
@@ -131,14 +172,16 @@ embedded placeholder at `/` until `web/dist` output is copied into
 ## Deviations (honest list)
 
 1. **Stdlib `net/http` instead of Gin/GORM.** The PRD's example stack named
-   Gin-style frameworks, but phase 1 was built dependency-free on the Go
-   standard library (zero external modules — `go.mod` has no requires).
+   Gin-style frameworks, but phase 1 was built on the Go standard library.
    Routing, envelope and middleware are hand-rolled behind the same
    interfaces, so swapping in Gin later touches `internal/kernel` only.
-2. **In-memory repositories.** PostgreSQL is the target (AD-03), but phase 1
-   runs/tests against in-memory implementations behind interfaces, with the
-   PostgreSQL dialect implemented in `internal/dialect`. No live PG is
-   required to run or test. The kernel `Pool` is a `MemoryPool` marker impl.
+   The one external dependency is now the PostgreSQL driver
+   (`github.com/jackc/pgx/v5`, via `database/sql`).
+2. **Repositories: in-memory by default, PostgreSQL when configured.**
+   Phase 1 shipped in-memory implementations behind interfaces; since
+   2026-11-30 a real PostgreSQL pool + stores sit behind the same
+   interfaces and are selected by `SYSTEM_BASE_DB_DSN` (see "PostgreSQL
+   persistence" above). No live PG is required to run or unit-test.
 3. **Password hashing** uses iterated SHA-256 (10,000 rounds) with per-user
    salt from the stdlib, instead of bcrypt/argon2 (which need `x/crypto`).
    Acceptable for phase 1; swap before production.
@@ -148,5 +191,6 @@ embedded placeholder at `/` until `web/dist` output is copied into
    consistent; `npm install` was not run (see build steps above). The
    backend serves the checked-in placeholder instead.
 6. M05/M06 are skeletons at phase-1 depth: error-code registry is in-memory
-   (no online override UI yet), audit is append-only in-memory (no
-   persistence/rotation yet).
+   (no online override UI yet); audit is append-only and persists to
+   PostgreSQL when a DSN is configured (rotation by the 1095d retention
+   config is not implemented yet).

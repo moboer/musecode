@@ -5,7 +5,6 @@ package m01
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -81,7 +80,7 @@ func (p *Plugin) uninstall(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Purge bool `json:"purge"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	_ = contract.DecodeJSON(r, &body)
 	err := p.K.Uninstall(r.Context(), id, body.Purge)
 	var depErr *kernel.DependentsError
 	if errors.As(err, &depErr) {
@@ -109,7 +108,7 @@ func (p *Plugin) getConfig(w http.ResponseWriter, r *http.Request) {
 
 func (p *Plugin) setConfig(w http.ResponseWriter, r *http.Request) {
 	var cfg map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+	if err := contract.DecodeJSON(r, &cfg); err != nil {
 		contract.WriteError(w, r, http.StatusBadRequest, &contract.AppError{Code: 1006})
 		return
 	}

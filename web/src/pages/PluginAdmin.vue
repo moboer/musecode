@@ -31,6 +31,8 @@ async function act(id: string, action: 'enable' | 'disable' | 'uninstall') {
     message.value = `${env.reason}（target: ${env.target ?? id}）`
   }
   await load()
+  // Plugin state changed: menus (M09) may have gained/lost entries.
+  window.dispatchEvent(new Event('sb:menus-changed'))
 }
 
 onMounted(load)

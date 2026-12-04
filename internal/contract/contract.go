@@ -6,9 +6,21 @@ package contract
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 )
+
+// MaxBodyBytes caps JSON request bodies decoded via DecodeJSON.
+const MaxBodyBytes = 1 << 20
+
+// DecodeJSON decodes one JSON request body with a hard size cap. It is
+// the single body-decoding helper for all modules (m01/m02 previously
+// each carried a copy, one of them unbounded).
+func DecodeJSON(r *http.Request, v any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(io.LimitReader(r.Body, MaxBodyBytes)).Decode(v)
+}
 
 type Envelope struct {
 	Code          int    `json:"code"`

@@ -16,7 +16,11 @@ import (
 type Echo struct{ cfg map[string]any }
 
 func (e *Echo) Manifest() kernel.Manifest {
-	return kernel.Manifest{ID: "demo-echo", Version: "1.0.0", KernelRange: ">=1.0.0"}
+	return kernel.Manifest{ID: "demo-echo", Version: "1.0.0", KernelRange: ">=1.0.0",
+		Menus: []kernel.MenuItem{
+			{Path: "/demo/echo", Title: "演示回显", Icon: "echo", Order: 10,
+				Permission: "demo.echo.read", Component: "DemoEcho"},
+		}}
 }
 func (e *Echo) Init(context.Context) error      { return nil }
 func (e *Echo) Start(context.Context) error     { return nil }

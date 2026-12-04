@@ -1,0 +1,18 @@
+[Unit]
+Description=system-base microkernel demo service (phase 1)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hatch/workspace/system-base
+Environment=SYSTEM_BASE_ADDR=:18082
+Environment=SYSTEM_BASE_DB_DSN=postgres://postgres@localhost:5432/system_base?sslmode=disable
+ExecStart=/home/hatch/workspace/system-base/bin/system-base
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -21,6 +21,21 @@ type Manifest struct {
 	Dependencies []string          `json:"dependencies"`
 	Permissions  []string          `json:"permissions"`
 	ConfigSchema map[string]string `json:"config_schema,omitempty"`
+	Menus        []MenuItem        `json:"menus,omitempty"`
+}
+
+// MenuItem is one menu entry a plugin declares (M09). Path is the frontend
+// route, Component is the frontend page-registry key, Permission is an M02
+// action (empty = visible to any authenticated user). Parent groups items
+// under a parent menu path; Order sorts siblings ascending.
+type MenuItem struct {
+	Path       string `json:"path"`
+	Title      string `json:"title"`
+	Icon       string `json:"icon,omitempty"`
+	Order      int    `json:"order"`
+	Parent     string `json:"parent,omitempty"`
+	Permission string `json:"permission,omitempty"`
+	Component  string `json:"component,omitempty"`
 }
 
 // Route is one HTTP route owned by a plugin. Pattern segments may contain

@@ -3,6 +3,7 @@
 package audit
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -44,14 +45,11 @@ func redact(m map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		lk := k
-		// local secret check to avoid an import cycle with kernel
-		secret := false
-		for _, s := range []string{"password", "token", "secret"} {
-			if containsFold(lk, s) {
-				secret = true
-			}
-		}
+		// Local secret check (kernel.IsSecretKey is not importable here
+		// without a cycle through m02); stdlib fold-contains is enough —
+		// this replaces a ~30-line hand-rolled rune matcher.
+		lk := strings.ToLower(k)
+		secret := strings.Contains(lk, "password") || strings.Contains(lk, "token") || strings.Contains(lk, "secret")
 		if secret {
 			out[k] = "***"
 		} else {
@@ -59,34 +57,6 @@ func redact(m map[string]any) map[string]any {
 		}
 	}
 	return out
-}
-
-func containsFold(s, sub string) bool {
-	ls, lsub := []rune(s), []rune(sub)
-	_ = ls
-	// simple case-insensitive contains
-	toLower := func(r rune) rune {
-		if r >= 'A' && r <= 'Z' {
-			return r + 32
-		}
-		return r
-	}
-	runes := []rune(s)
-	subr := []rune(sub)
-	_ = lsub
-	for i := 0; i+len(subr) <= len(runes); i++ {
-		ok := true
-		for j := range subr {
-			if toLower(runes[i+j]) != toLower(subr[j]) {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *MemoryStore) Append(r Record) Record {

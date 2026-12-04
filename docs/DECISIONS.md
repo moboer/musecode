@@ -20,6 +20,7 @@ No TBD remains in phase 1; changing any row is a controlled change to this file.
 - Backend: Go 1.24 (stdlib `net/http` — see Deviations in README), single process
 - Frontend: Vue 3 + TypeScript + Vite (`web/`)
 - DB target: PostgreSQL; phase-1 runtime/tests use in-memory repositories behind interfaces
+- Persistence landed 2026-11-30 (no decision changed): real PG pool (`internal/pgdb`, pgx/stdlib) behind `kernel.Pool`; PG stores for tenants/orgs/users/actions/records (`internal/store/pgstore`), plugin config (`kernel.ConfigStore`), and append-only audit (`audit.PGStore`). Selected by `SYSTEM_BASE_DB_DSN`; unset = in-memory. Sessions remain in-process per AD-04(a) and are NOT persisted. Schema is idempotent startup DDL in `internal/pgdb`.
 
 ## Frozen numbers
 
